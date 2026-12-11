@@ -119,8 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
             }
         }
 
-        const changedDependencyNames = new Set(
-            [...project.dependencies, ...project.devDependencies].filter(dependency => dependency.hasChanged()).map(dependency => dependency.name)
+        //every community package the project depends on directly, changed or not. A dependency's changelog never
+        //gets to describe one of these (at any depth), so each package only shows up at its outermost level
+        const directDependencyNames = new Set(
+            [...project.dependencies, ...project.devDependencies].map(dependency => dependency.name)
         );
         for (const dependency of [...project.dependencies, ...project.devDependencies]) {
             if (!utils.isVersion(dependency.previousReleaseVersion)) {
@@ -136,7 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
                             `Notable changes since ${dependency.previousReleaseVersion}:`
                         ].join('')
                     );
-                    const curatedLines = this.getCuratedDependencyLines(dependency, dependencyProject, changedDependencyNames);
+                    const curatedLines = this.getCuratedDependencyLines(dependency, dependencyProject, directDependencyNames);
                     if (curatedLines) {
                         sectionMap.Changed.push(...curatedLines);
                     } else {
@@ -261,14 +263,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     }
 
     /**
-     * Drop dependency blocks (bullet plus children) for packages the target project depends on directly and
-     * whose version changes in this release, since those get their own upgrade block. Blocks for any other
-     * package, including a direct dependency that is unchanged, are kept.
+     * Drop dependency blocks (bullet plus everything nested under it) for packages the target project depends on
+     * directly, at any depth. A direct dependency is only ever described at the outermost level: by its own
+     * upgrade block when it changes, and not at all when it doesn't (the version a dependency bundles is not the
+     * one the target ships). Blocks for any other package are kept, with their own nested blocks filtered the same way.
      */
-    private removeDirectDependencyBlocks(items: ChangelogBullet[], changedDependencyNames: Set<string>) {
-        return items.filter(item => {
-            const [, packageName] = ChangelogGenerator.DEPENDENCY_BLOCK_REGEX.exec(item.text) ?? [];
-            return !packageName || !changedDependencyNames.has(packageName);
+    private removeDirectDependencyBlocks(items: ChangelogBullet[], directDependencyNames: Set<string>) {
+        const isDirectDependencyBlock = (text: string) => {
+            const [, packageName] = ChangelogGenerator.DEPENDENCY_BLOCK_REGEX.exec(text.trim()) ?? [];
+            return !!packageName && directDependencyNames.has(packageName);
+        };
+        return items.filter(item => !isDirectDependencyBlock(item.text)).map(item => {
+            const children: string[] = [];
+            //indent of a removed nested block's bullet; lines indented deeper than this belong to it
+            let skipIndent: number;
+            for (const child of item.children) {
+                const indent = /^\s*/.exec(child)[0].length;
+                if (skipIndent !== undefined) {
+                    if (indent > skipIndent) {
+                        continue;
+                    }
+                    skipIndent = undefined;
+                }
+                if (/^\s*[-*]\s/.test(child) && isDirectDependencyBlock(child)) {
+                    skipIndent = indent;
+                    continue;
+                }
+                children.push(child);
+            }
+            return { ...item, children: children };
         });
     }
 
@@ -338,7 +361,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      * why) when the curated changelog can't be used, so the caller can fall back to commit messages. Sections that
      * exist but hold no bullets yield an empty array, which is deliberate curation rather than a failure.
      */
-    private getCuratedDependencyLines(dependency: ProjectDependency, dependencyProject: Project, changedDependencyNames: Set<string>) {
+    private getCuratedDependencyLines(dependency: ProjectDependency, dependencyProject: Project, directDependencyNames: Set<string>) {
         const fallBack = (reason: string) => {
             logger.log(`Using commit messages for ${dependency.name}@${dependency.newVersion}: ${reason}`);
             return undefined as string[];
@@ -364,7 +387,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
         }
         const bullets = this.removeDirectDependencyBlocks(
             this.extractBullets(this.selectNewSections(newSections, oldSections)),
-            changedDependencyNames
+            directDependencyNames
         );
         return this.mergeDuplicateBullets(bullets, { dir: dependencyProject.dir, ref: `v${dependency.newVersion}` });
     }
