@@ -596,15 +596,114 @@ describe('Test ReleaseCreator.ts', () => {
                 expect(lines[3]).to.contain('upgrade to [roku-deploy@2.0.0]');
             });
 
-            it('keeps the block when the direct dependency on that package is unchanged', () => {
+            it('removes the block when the direct dependency on that package is unchanged', () => {
                 const lines = getUpgradeLines({
                     changelogs: { '2.0.0': nestedChangelog, '1.0.0': oldNestedChangelog },
                     unchangedDependencyNames: ['roku-deploy'],
                     previousVersion: '1.0.0',
                     newVersion: '2.0.0'
                 });
-                expect(lines).to.have.lengthOf(5);
-                expect(lines[3]).to.contain('upgrade to [roku-deploy@4.0.0]');
+                //the target ships its own roku-deploy, so the version brighterscript bundles is irrelevant
+                expect(lines.slice(2)).to.eql(['     - Own change (#5)']);
+                expect(lines.some(line => line.includes('roku-deploy'))).to.be.false;
+            });
+
+            it('removes a direct dependency block nested deeper inside another dependency block', () => {
+                const deepChangelog = [
+                    `## [2.0.0](${depUrl}) - 2026-09-20`,
+                    '### Changed',
+                    ' - Own change (#5)',
+                    ' - upgrade to [bslib@0.2.0](https://github.com/rokucommunity/bslib/blob/v0.2.0/CHANGELOG.md#020---2026-09-19). Notable changes since 0.1.0:',
+                    '     - bslib change (#7)',
+                    '     - upgrade to [roku-deploy@4.0.0](https://github.com/rokucommunity/roku-deploy/blob/v4.0.0/CHANGELOG.md#400---2026-09-19). Notable changes since 3.0.0:',
+                    '         - deploy change (#9)',
+                    '             wrapped deploy text',
+                    '     - upgrade to [@rokucommunity/logger@0.5.0](https://github.com/rokucommunity/logger/blob/v0.5.0/CHANGELOG.md#050---2026-09-19). Notable changes since 0.4.0:',
+                    '         - logger change (#11)',
+                    '     - another bslib change (#8)',
+                    `## [1.0.0](${depUrl}) - 2026-01-01`
+                ].join('\n');
+                const lines = getUpgradeLines({
+                    changelogs: { '2.0.0': deepChangelog, '1.0.0': oldNestedChangelog },
+                    unchangedDependencyNames: ['roku-deploy'],
+                    previousVersion: '1.0.0',
+                    newVersion: '2.0.0'
+                });
+                expect(lines.slice(2)).to.eql([
+                    '     - Own change (#5)',
+                    '     - upgrade to [bslib@0.2.0](https://github.com/rokucommunity/bslib/blob/v0.2.0/CHANGELOG.md#020---2026-09-19). Notable changes since 0.1.0:',
+                    '         - bslib change (#7)',
+                    '         - upgrade to [@rokucommunity/logger@0.5.0](https://github.com/rokucommunity/logger/blob/v0.5.0/CHANGELOG.md#050---2026-09-19). Notable changes since 0.4.0:',
+                    '             - logger change (#11)',
+                    '         - another bslib change (#8)'
+                ]);
+            });
+
+            it('removes every direct dependency at every depth (roku-debug 0.24.8 regression)', () => {
+                //roku-debug depends on brighterscript, roku-deploy and @rokucommunity/logger. brighterscript@0.73.9 bundled
+                //its own roku-deploy upgrade, which was wrongly nested under the brighterscript block
+                const brighterscriptChangelog = [
+                    `## [0.73.9](${depUrl}) - 2026-12-11`,
+                    '### Changed',
+                    ' - Security enhancements ([#1951](https://github.com/rokucommunity/brighterscript/pull/1951))',
+                    ' - upgrade to [roku-deploy@3.18.5](https://github.com/rokucommunity/roku-deploy/blob/v3.18.5/CHANGELOG.md#3185---2026-12-11). Notable changes since 3.18.4:',
+                    '     - Security enhancements ([#399](https://github.com/rokucommunity/roku-deploy/pull/399))',
+                    '     - upgrade to [@rokucommunity/logger@0.4.3](https://github.com/rokucommunity/logger/blob/v0.4.3/CHANGELOG.md#043---2026-12-10). Notable changes since 0.4.2:',
+                    '         - logger fix (#3)',
+                    '     - fix: ignore commented manifest lines ([#477](https://github.com/rokucommunity/roku-deploy/pull/477))',
+                    ' - upgrade to [@rokucommunity/logger@0.4.3](https://github.com/rokucommunity/logger/blob/v0.4.3/CHANGELOG.md#043---2026-12-10). Notable changes since 0.4.2:',
+                    '     - logger fix (#3)',
+                    '### Fixed',
+                    ' - Fix "Maximum call stack size exceeded" ([#1937](https://github.com/rokucommunity/brighterscript/pull/1937))',
+                    `## [0.73.7](${depUrl}) - 2026-10-20`
+                ].join('\n');
+                const lines = getUpgradeLines({
+                    changelogs: { '0.73.9': brighterscriptChangelog, '0.73.7': `## [0.73.7](${depUrl}) - 2026-10-20` },
+                    unchangedDependencyNames: ['roku-deploy', '@rokucommunity/logger'],
+                    previousVersion: '0.73.7',
+                    newVersion: '0.73.9'
+                });
+                expect(lines.slice(2)).to.eql([
+                    '     - Security enhancements ([#1951](https://github.com/rokucommunity/brighterscript/pull/1951))',
+                    '     - Fix "Maximum call stack size exceeded" ([#1937](https://github.com/rokucommunity/brighterscript/pull/1937))'
+                ]);
+                expect(lines.some(line => /roku-deploy|logger/.test(line))).to.be.false;
+            });
+
+            it('removeDirectDependencyBlocks strips matching blocks at every depth and keeps everything else', () => {
+                const items = [
+                    { text: '- upgrade to [roku-deploy@1.0.0](url):', children: ['    - a'] },
+                    { text: '- downgrade from 2.0.0 to [roku-deploy@1.0.0](url).', children: [] },
+                    { text: '- added [roku-deploy@1.0.0](url)', children: [] },
+                    {
+                        text: '- upgrade to [other@1.0.0](url):',
+                        children: [
+                            '    - keep 1',
+                            '    * added [roku-deploy@1.0.0](url)',
+                            '    - upgrade to [nested@1.0.0](url):',
+                            '        - keep 2',
+                            '        - upgrade to [roku-deploy@1.0.0](url):',
+                            '            - drop',
+                            '              drop wrapped',
+                            '        - keep 3',
+                            '    - keep 4'
+                        ]
+                    },
+                    { text: '- mentions roku-deploy but is not a block', children: [] }
+                ];
+                expect(changelogGenerator['removeDirectDependencyBlocks'](items, new Set(['roku-deploy']))).to.eql([
+                    {
+                        text: '- upgrade to [other@1.0.0](url):',
+                        children: [
+                            '    - keep 1',
+                            '    - upgrade to [nested@1.0.0](url):',
+                            '        - keep 2',
+                            '        - keep 3',
+                            '    - keep 4'
+                        ]
+                    },
+                    { text: '- mentions roku-deploy but is not a block', children: [] }
+                ]);
             });
 
             it('keeps the block, re-indented, when the target does not depend on it', () => {
